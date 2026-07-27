@@ -27,6 +27,16 @@ class AssistantViewModel : ViewModel() {
         when (state.value) {
             VoiceSessionState.Connected -> client.beginTurn()
             VoiceSessionState.Speaking, VoiceSessionState.Listening, VoiceSessionState.Thinking -> client.interrupt()
+            VoiceSessionState.Error, VoiceSessionState.Disconnected -> {
+                viewModelScope.launch { client.connect(systemPrompt = AppConfig.SYSTEM_PROMPT) }
+            }
+            else -> Unit
+        }
+    }
+
+    fun onAppBackgrounded() {
+        when (state.value) {
+            VoiceSessionState.Speaking, VoiceSessionState.Listening, VoiceSessionState.Thinking -> client.interrupt()
             else -> Unit
         }
     }

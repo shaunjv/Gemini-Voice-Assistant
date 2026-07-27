@@ -14,8 +14,11 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.liveGenerationConfig
 import com.shaun.assistant.config.AppConfig
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -29,10 +32,14 @@ class GeminiLiveVoiceClient(private val scope: CoroutineScope) : RealtimeVoiceCl
 
     private var session: LiveSession? = null
     private var toolCallHandler: (suspend (String, Map<String, Any?>) -> Map<String, Any?>)? = null
+    private var idleResetJob: Job? = null
+    private var monitorJob: Job? = null
+    private var hasConnectedBefore = false
 
     override suspend fun connect(systemPrompt: String) {
-        _state.value = VoiceSessionState.Connecting
-        addSystemEvent("Connecting...")
+        val isReconnect = hasConnectedBefore
+        _state.value = if (isReconnect) VoiceSessionState.Reconnecting else VoiceSessionState.Connecting
+        addSystemEvent(if (isReconnect) "Reconnecting..." else "Connecting...")
         try {
             val model = Firebase.ai(backend = GenerativeBackend.googleAI())
                 .liveModel(
@@ -45,8 +52,10 @@ class GeminiLiveVoiceClient(private val scope: CoroutineScope) : RealtimeVoiceCl
                     systemInstruction = content { text(systemPrompt) }
                 )
             session = model.connect()
+            hasConnectedBefore = true
             _state.value = VoiceSessionState.Connected
             addSystemEvent("Connected")
+            monitorConnection()
         } catch (e: Exception) {
             Log.e(TAG, "Connect failed", e)
             _state.value = VoiceSessionState.Error
@@ -64,12 +73,15 @@ class GeminiLiveVoiceClient(private val scope: CoroutineScope) : RealtimeVoiceCl
                         input?.text?.let {
                             _state.value = VoiceSessionState.Listening
                             addUtterance(TranscriptEntry.Speaker.User, it)
+                            scheduleIdleReset()
                         }
                         output?.text?.let {
                             _state.value = VoiceSessionState.Speaking
                             addUtterance(TranscriptEntry.Speaker.Assistant, it)
+                            scheduleIdleReset()
                         }
-                    }
+                    },
+                    enableInterruptions = true
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "startAudioConversation failed", e)
@@ -85,29 +97,62 @@ class GeminiLiveVoiceClient(private val scope: CoroutineScope) : RealtimeVoiceCl
     }
 
     override fun interrupt() {
+        idleResetJob?.cancel()
         session?.stopAudioConversation()
         _state.value = VoiceSessionState.Connected
         addSystemEvent("Stopped")
     }
 
     override suspend fun disconnect() {
+        idleResetJob?.cancel()
+        monitorJob?.cancel()
         session?.close()
         session = null
         _state.value = VoiceSessionState.Disconnected
         addSystemEvent("Disconnected")
     }
 
+    private fun scheduleIdleReset() {
+        idleResetJob?.cancel()
+        idleResetJob = scope.launch {
+            delay(2500)
+            _state.value = VoiceSessionState.Connected
+        }
+    }
+
+    private fun monitorConnection() {
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
+            while (isActive) {
+                delay(5000)
+                val currentSession = session ?: return@launch
+                if (currentSession.isClosed()) {
+                    Log.w(TAG, "Detected closed session")
+                    _state.value = VoiceSessionState.Error
+                    addSystemEvent("Connection lost")
+                    return@launch
+                }
+            }
+        }
+    }
+
     override fun onToolCall(handler: suspend (name: String, args: Map<String, Any?>) -> Map<String, Any?>) {
         toolCallHandler = handler
     }
 
-    private fun addUtterance(speaker: TranscriptEntry.Speaker, message: String) {
-        _transcript.value = _transcript.value + TranscriptEntry.Utterance(
-            id = UUID.randomUUID().toString(),
-            timestampMs = System.currentTimeMillis(),
-            speaker = speaker,
-            message = message
-        )
+    private fun addUtterance(speaker: TranscriptEntry.Speaker, fragment: String) {
+        val current = _transcript.value
+        val last = current.lastOrNull()
+        _transcript.value = if (last is TranscriptEntry.Utterance && last.speaker == speaker) {
+            current.dropLast(1) + last.copy(message = last.message + fragment)
+        } else {
+            current + TranscriptEntry.Utterance(
+                id = UUID.randomUUID().toString(),
+                timestampMs = System.currentTimeMillis(),
+                speaker = speaker,
+                message = fragment
+            )
+        }
     }
 
     private fun addSystemEvent(description: String) {
